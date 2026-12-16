@@ -15,6 +15,10 @@ interface Minted {
   config: { json: unknown; codex: string };
 }
 
+/** Posthorse (loaded from index.html). Identify by opaque user id only. */
+const posthorse = () =>
+  (window as unknown as { posthorse?: { identify(id: string): void; reset(): void } }).posthorse;
+
 async function post(path: string, body: unknown): Promise<Response> {
   return fetch(path, {
     method: "POST",
@@ -41,7 +45,10 @@ export function AccountView({ onToken }: { onToken: (token: string) => void }): 
   const loadSession = () =>
     fetch("/api/auth/get-session", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((s) => setSession(s && s.user ? (s as Session) : null))
+      .then((s) => {
+        setSession(s && s.user ? (s as Session) : null);
+        if (s && s.user) posthorse()?.identify((s as Session).user.id);
+      })
       .catch(() => setSession(null))
       .finally(() => setChecked(true));
 
@@ -180,6 +187,7 @@ export function AccountView({ onToken }: { onToken: (token: string) => void }): 
               void post("/api/auth/sign-out", {}).then(() => {
                 setSession(null);
                 setMinted(undefined);
+                posthorse()?.reset();
               })
             }
           >

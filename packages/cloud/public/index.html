@@ -8,6 +8,15 @@
   <meta name="description" content="Argus console — verification runs, evidence-graded verdicts, and the live browser fleet." />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='%230a0a09'/><g fill='none' stroke='%23ECECE5' stroke-width='1.4'><circle cx='12' cy='12' r='6.4'/><circle cx='12' cy='12' r='1.3' fill='%23ECECE5' stroke='none'/><path d='M12 3.4v2.6M12 18v2.6M3.4 12H6M18 12h2.6' stroke-linecap='round'/></g></svg>" />
   <title>Argus — browser verification console</title>
+  <!-- Posthorse analytics. Identifies the signed-in user by opaque id only (never email or name). -->
+  <script src="https://posthorse.everyai-com.workers.dev/sdk/posthorse.min.js"
+    data-host="https://posthorse.everyai-com.workers.dev" data-key="phi_15d68ce39033ae0d5433a96c9ee61123" data-record defer></script>
+  <script type="module">
+    fetch("/api/auth/get-session", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s) => { if (s && s.user && s.user.id && window.posthorse) window.posthorse.identify(s.user.id); })
+      .catch(() => {});
+  </script>
   <script type="module" crossorigin src="/assets/index-DLAqDWaL.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-8DkQ9gKM.css">
 </head>
