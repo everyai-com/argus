@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { FlowVerdictSchema } from "@argus/shared";
+import { readFileSync } from "node:fs";
+import { FlowReplayResultSchema, FlowVerdictSchema, JUDGE_UNAVAILABLE } from "@argus/shared";
 import type { Flow } from "@argus/shared";
-import { ambiguityDecision } from "./flows";
+import { ambiguityDecision, withTriage } from "./flows";
 import { rehomeFlow } from "./flow-utils";
 
 const flow: Flow = {
@@ -60,5 +61,48 @@ describe("ambiguous anchors", () => {
   it("stays legible when candidates cannot be described", () => {
     const d = ambiguityDecision(0, ".btn", "css", 12, []);
     expect(d.whatChanged).toBe('step 0: anchor ".btn" (via css) matched 12 elements');
+  });
+});
+
+describe("vision judge removed (no Workers AI)", () => {
+  const failed = () => ({
+    flow: "checkout",
+    status: "error" as const,
+    stepsRun: 1,
+    durationMs: 10,
+    screenshotKey: "tenants/t/runs/r/final.png",
+    decision: {
+      verdict: "success_condition_failed" as const,
+      whatChanged: "success predicate failed",
+      nextAction: "fix it",
+    },
+  });
+
+  it("marks a failure that would have been triaged as judge-unavailable, verdict untouched", () => {
+    const out = withTriage(failed(), {});
+    expect(out.triage).toBeUndefined();
+    expect(out.judge).toEqual(JUDGE_UNAVAILABLE);
+    expect(out.status).toBe("error");
+    expect(FlowReplayResultSchema.parse(out).judge?.status).toBe("unavailable");
+  });
+
+  it("stays silent when the caller opted out or nothing failed", () => {
+    expect(withTriage(failed(), { judge: false }).judge).toBeUndefined();
+    expect(withTriage({ flow: "checkout", status: "ok", stepsRun: 1, durationMs: 10 }, {}).judge).toBeUndefined();
+  });
+
+  it("still parses a stored result that carries old triage", () => {
+    const old = {
+      ...failed(),
+      triage: { bugClass: "dead_button", severity: "major", needsHuman: false, confidence: 0.7, model: "clef-flash" },
+    };
+    expect(FlowReplayResultSchema.parse(old).triage?.bugClass).toBe("dead_button");
+  });
+
+  it("keeps the ai binding out of every wrangler config", () => {
+    for (const rel of ["../wrangler.jsonc", "../../../apps/demo/wrangler.jsonc"]) {
+      const text = readFileSync(new URL(rel, import.meta.url).pathname, "utf8");
+      expect(text).not.toMatch(/"ai"\s*:/);
+    }
   });
 });

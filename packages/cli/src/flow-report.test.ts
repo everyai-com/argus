@@ -105,6 +105,29 @@ describe("formatFlowFailures", () => {
   });
 });
 
+describe("formatFlowFailures — judge removed", () => {
+  const base = {
+    flow: "unknown",
+    status: "error",
+    stepsRun: 1,
+    decision: { verdict: "error", whatChanged: "boom", nextAction: "fix" },
+  };
+  it("says the triage is unavailable instead of printing nothing", () => {
+    const lines = formatFlowFailures(
+      [{ ...base, judge: { status: "unavailable", reason: "vision judge removed" } }],
+      []
+    );
+    expect(lines).toContain("    triage:    unavailable — vision judge removed");
+  });
+  it("still prints triage from an older server", () => {
+    const lines = formatFlowFailures(
+      [{ ...base, triage: { bugClass: "dead_button", severity: "major", needsHuman: true, confidence: 0.7 } }],
+      []
+    );
+    expect(lines).toContain("    triage:    dead_button · major · needs human · confidence 0.7");
+  });
+});
+
 describe("describePredicate", () => {
   it("falls back to JSON for kinds it does not know", () => {
     expect(describePredicate({ kind: "storage", key: "k" })).toBe('{"kind":"storage","key":"k"}');

@@ -463,7 +463,7 @@ app.post("/v1/audit", async (c) => {
 const ReplayRequestSchema = z.object({
   flow: FlowSchema,
   heal: z.boolean().default(false),
-  /** Attach vision-judge triage to failures. Default true; false = pure deterministic. */
+  /** Vision judge is removed; accepted for compatibility. Unless false, failures carry `judge.status: "unavailable"`. */
   judge: z.boolean().default(true),
 });
 
@@ -491,7 +491,7 @@ const VerifyRequestSchema = z.object({
   project: z.string().max(60).optional(),
   /** Who/what triggered the run (`cli`, `mcp`, `ci:…`, `agent:…`) — run attribution. */
   actor: ActorSchema.optional(),
-  /** Attach vision-judge triage to failures. Default true; false = pure deterministic. */
+  /** Vision judge is removed; accepted for compatibility. Unless false, failures carry `judge.status: "unavailable"`. */
   judge: z.boolean().default(true),
 });
 
