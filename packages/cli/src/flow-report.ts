@@ -132,6 +132,8 @@ export function formatFlowFailures(results: unknown, flows: unknown[], opts: Flo
         `    triage:    ${String(t.bugClass)} · ${String(t.severity)}${t.needsHuman ? " · needs human" : ""}` +
           `${num(t.confidence) === undefined ? "" : ` · confidence ${t.confidence}`}`
       );
+    } else if (isObj(r.judge) && str(r.judge.reason)) {
+      lines.push(`    triage:    ${String(r.judge.status)} — ${clip(r.judge.reason as string)}`);
     }
   }
   return lines;

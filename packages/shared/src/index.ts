@@ -618,8 +618,15 @@ export const ScreenshotResponseSchema = z.object({
 export type ScreenshotResponse = z.infer<typeof ScreenshotResponseSchema>;
 
 // ---------------------------------------------------------------------------
-// Judge — the vision decision layer (Cloudflare Clef, Jev-API compatible)
+// Judge — the vision decision layer (REMOVED: no Workers AI on this Worker)
 //
+// The judge ran on Cloudflare Clef through the Workers AI binding. That
+// binding is gone, so no result carries a judgment any more. The judgment
+// schemas below stay so stored reports and existing clients still parse; a
+// result that would have been judged now carries `judge: { status:
+// "unavailable", reason }` instead (see JudgeStatusSchema).
+//
+// What the layer was:
 // Deterministic engines stay the verdict source of truth: predicates decide
 // pass/fail, pixel-diff detects change. The judge only ADDS judgments on top:
 // visual-diff adjudication (regression vs rendering noise) and failure triage
@@ -680,6 +687,22 @@ export const JudgedSeveritySchema = z.object({
 });
 export type JudgedSeverity = z.infer<typeof JudgedSeveritySchema>;
 
+/**
+ * Why a result carries no judgment. Set wherever the judge would have run (a
+ * failed replay, an audit with diffs or findings to grade) and was asked for
+ * (`judge` not false), so "no triage" is never mistaken for "judge saw nothing".
+ */
+export const JudgeStatusSchema = z.object({
+  status: z.literal("unavailable"),
+  reason: z.string().max(200),
+});
+export type JudgeStatus = z.infer<typeof JudgeStatusSchema>;
+
+export const JUDGE_UNAVAILABLE: JudgeStatus = {
+  status: "unavailable",
+  reason: "vision judge removed (no Workers AI binding) — the deterministic result stands unrefined",
+};
+
 // ---------------------------------------------------------------------------
 // Smoke suite — the zero-config "just point it at my app" check
 // ---------------------------------------------------------------------------
@@ -726,7 +749,7 @@ export const FindingSchema = z.object({
       nextAction: z.string(),
     })
     .optional(),
-  /** Judge-refined severity, when the judge ran and was confident. */
+  /** Judge-refined severity. Never set now (judge removed); kept for stored reports. */
   judged: JudgedSeveritySchema.optional(),
 });
 export type Finding = z.infer<typeof FindingSchema>;
@@ -779,8 +802,9 @@ export const AuditRequestSchema = z.object({
    */
   authProfile: AuthProfileNameSchema.optional(),
   /**
-   * Run the vision decision layer (Clef) over visual diffs and findings.
-   * Default true. Set false for pure-deterministic runs with zero model cost.
+   * Formerly ran the vision judge over visual diffs and findings. The judge is
+   * removed, so every run is deterministic; still accepted for compatibility.
+   * Unless false, a report with something to judge says `judge.status: "unavailable"`.
    */
   judge: z.boolean().default(true),
 });
@@ -805,7 +829,7 @@ export const VisualDiffSchema = z.object({
   currentKey: z.string(),
   baselineKey: z.string().optional(),
   diffKey: z.string().optional(), // rendered diff image
-  /** Vision-judge adjudication, when the judge ran (see Judge section). */
+  /** Vision-judge adjudication. Never set now (judge removed); kept for stored reports. */
   judgment: VisualAdjudicationSchema.optional(),
 });
 export type VisualDiff = z.infer<typeof VisualDiffSchema>;
@@ -824,6 +848,8 @@ export const AuditReportSchema = z.object({
   brokenLinks: z.number().int().default(0),
   screenshots: SmokeReportSchema.shape.screenshots,
   findings: z.array(FindingSchema),
+  /** Present when the judge was asked for and had diffs/findings to judge, but is unavailable. */
+  judge: JudgeStatusSchema.optional(),
 });
 export type AuditReport = z.infer<typeof AuditReportSchema>;
 
@@ -947,8 +973,10 @@ export const FlowReplayResultSchema = z.object({
   evidenceTier: EvidenceTierSchema.optional(),
   durationMs: z.number(),
   screenshotKey: z.string().optional(), // final-state screenshot
-  /** Vision-judge triage, attached to failures when the judge ran. */
+  /** Vision-judge triage. Never set now (judge removed); kept for stored results. */
   triage: FailureTriageSchema.optional(),
+  /** Present on a failure that would have been triaged: the judge is unavailable. */
+  judge: JudgeStatusSchema.optional(),
 });
 export type FlowReplayResult = z.infer<typeof FlowReplayResultSchema>;
 

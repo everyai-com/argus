@@ -13,6 +13,7 @@ import type { Page } from "@cloudflare/playwright";
 import UPNG from "upng-js";
 import pixelmatch from "pixelmatch";
 import {
+  JUDGE_UNAVAILABLE,
   VIEWPORTS,
   type AuditReport,
   type AuditRequest,
@@ -23,12 +24,6 @@ import {
 } from "@argus/shared";
 import { hostOf, loadAuthProfile } from "./auth-store";
 import { writeRunMeta } from "./runs";
-import {
-  adjudicateVisualDiff,
-  gradeFindings,
-  GRADE_APPLY_CONFIDENCE,
-  NOISE_SUPPRESS_CONFIDENCE,
-} from "./judge";
 import { readHorizontalOverflow } from "@argus/core";
 import type { Env } from "./env";
 
@@ -96,16 +91,9 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
   let a11yViolations = 0;
   let findingSeq = 0;
   const fid = () => `f-${runId}-${++findingSeq}`;
-  // Vision-judge work collected during the loop, executed after the browser
-  // is released so judging never holds a browser lease.
-  const pendingVisual: Array<{
-    entry: VisualDiff;
-    finding: Finding;
-    currentPng: ArrayBufferLike;
-    baselinePng: ArrayBufferLike;
-    diffRatio: number;
-  }> = [];
-  const gradable: Finding[] = [];
+  // Visual diffs and console/network findings the removed vision judge would
+  // have refined. Counted so the report can say they went unjudged.
+  let unjudged = 0;
 
   const baseKey =
     req.baselineKey ??
@@ -342,15 +330,7 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
                   },
                 };
                 findings.push(finding);
-                if (req.judge !== false) {
-                  pendingVisual.push({
-                    entry,
-                    finding,
-                    currentPng: currentBuf,
-                    baselinePng: baseBuf,
-                    diffRatio: ratio,
-                  });
-                }
+                if (req.judge !== false) unjudged++;
               } else {
                 visual.push({ viewport, colorScheme, status: "match", diffRatio: 0, currentKey, baselineKey: blKey });
               }
@@ -378,7 +358,7 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
             },
           };
           findings.push(finding);
-          if (req.judge !== false) gradable.push(finding);
+          if (req.judge !== false) unjudged++;
         }
         for (const text of pageFails.slice(0, 5)) {
           const finding: Finding = {
@@ -394,7 +374,7 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
             },
           };
           findings.push(finding);
-          if (req.judge !== false) gradable.push(finding);
+          if (req.judge !== false) unjudged++;
         }
 
         // ---- links (collect + check once, FROM THE PAGE) -----------------
@@ -444,18 +424,6 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
     await releasePooledBrowser(env, browser);
   }
 
-  // ---- vision judge (browser already released; every call in parallel) ---
-  // Adjudication refines heuristic severities only — pixel diffs, console
-  // errors and failed requests are all still recorded above. When the judge
-  // abstains (no AI binding, timeout, low confidence) the deterministic
-  // result stands untouched.
-  if (req.judge !== false && (pendingVisual.length > 0 || gradable.length > 0)) {
-    await Promise.all([
-      ...pendingVisual.map((p) => adjudicateOne(env, req.url, p)),
-      gradeBatch(env, gradable),
-    ]);
-  }
-
   // ---- broken-link findings ----------------------------------------------
   let linksChecked = 0;
   let brokenLinks = 0;
@@ -498,6 +466,7 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
     brokenLinks,
     screenshots,
     findings,
+    ...(unjudged > 0 ? { judge: JUDGE_UNAVAILABLE } : {}),
   };
 
   await env.ARTIFACTS.put(`tenants/${owner}/runs/${runId}/audit-report.json`, JSON.stringify(report, null, 2), {
@@ -516,98 +485,4 @@ export async function runAudit(env: Env, req: AuditRequest, tenantId?: string): 
   });
 
   return report;
-}
-
-interface PendingAdjudication {
-  entry: VisualDiff;
-  finding: Finding;
-  currentPng: ArrayBufferLike;
-  baselinePng: ArrayBufferLike;
-  diffRatio: number;
-}
-
-async function adjudicateOne(env: Env, url: string, p: PendingAdjudication): Promise<void> {
-  let judgment;
-  try {
-    judgment = await adjudicateVisualDiff(env, {
-      baselinePng: p.baselinePng,
-      currentPng: p.currentPng,
-      diffRatio: p.diffRatio,
-      viewport: p.entry.viewport,
-      url,
-    });
-  } catch {
-    return;
-  }
-  if (!judgment) return;
-  p.entry.judgment = judgment;
-  const pct = Math.round(judgment.confidence * 100);
-  const orig = p.finding.severity;
-
-  if (judgment.verdict === "rendering_noise" && judgment.confidence >= NOISE_SUPPRESS_CONFIDENCE) {
-    p.finding.severity = "info";
-    p.finding.judged = {
-      severity: "info",
-      confidence: judgment.confidence,
-      model: judgment.model,
-      note: `was ${orig} — vision judge calls this rendering noise (${pct}%)`,
-    };
-    p.finding.decision = {
-      whatChanged: "pixels differ from baseline, but only rendering noise a user would not notice",
-      nextAction: "no action needed — approve the baseline at will, or leave it",
-    };
-  } else if (
-    judgment.verdict === "content_change" &&
-    judgment.confidence >= GRADE_APPLY_CONFIDENCE &&
-    (orig === "critical" || orig === "major")
-  ) {
-    p.finding.severity = "minor";
-    p.finding.judged = {
-      severity: "minor",
-      confidence: judgment.confidence,
-      model: judgment.model,
-      note: `was ${orig} — same layout, legitimately different content (${pct}%)`,
-    };
-  } else if (
-    judgment.verdict === "real_regression" &&
-    judgment.confidence >= GRADE_APPLY_CONFIDENCE &&
-    judgment.severity !== "none" &&
-    judgment.severity !== orig
-  ) {
-    p.finding.severity = judgment.severity;
-    p.finding.judged = {
-      severity: judgment.severity,
-      confidence: judgment.confidence,
-      model: judgment.model,
-      note: `was ${orig} — vision-judged ${judgment.severity} (${pct}%)`,
-    };
-  }
-  // Inconclusive or under-confident: deterministic severity stands, and the
-  // judgment stays on the visual entry for transparency.
-}
-
-async function gradeBatch(env: Env, findings: Finding[]): Promise<void> {
-  if (findings.length === 0) return;
-  let out;
-  try {
-    out = await gradeFindings(
-      env,
-      findings.map((f) => ({ id: f.id, category: f.category, summary: f.summary, detail: f.detail }))
-    );
-  } catch {
-    return;
-  }
-  if (!out) return;
-  for (const f of findings) {
-    const g = out.grades[f.id];
-    if (!g || g.confidence < GRADE_APPLY_CONFIDENCE || g.severity === f.severity) continue;
-    const orig = f.severity;
-    f.severity = g.severity;
-    f.judged = {
-      severity: g.severity,
-      confidence: g.confidence,
-      model: out.model,
-      note: `was ${orig}`,
-    };
-  }
 }

@@ -14,6 +14,7 @@
 import { acquirePooledBrowser, releasePooledBrowser } from "./pool";
 import type { Page, Locator } from "@cloudflare/playwright";
 import {
+  JUDGE_UNAVAILABLE,
   VIEWPORTS,
   type Flow,
   type FlowReplayResult,
@@ -29,7 +30,6 @@ import {
   type Buffers,
 } from "@argus/core";
 import { evalPredicate, nearestMatch, resolveAnchor, weakestTier } from "./verify";
-import { triageFlowFailure } from "./judge";
 import { hostOf, loadAuthProfile, saveAuthProfile } from "./auth-store";
 import { rehomeFlow } from "./flow-utils";
 import type { Env } from "./env";
@@ -159,7 +159,7 @@ export async function replayFlow(
         if (matched > 1) {
           // Ambiguity is an error, never a guess.
           const key = await finalShot(env, owner, page, flow.name);
-          return await withTriage(env, {
+          return withTriage({
             flow: flow.name,
             status: "error",
             stepsRun: i,
@@ -168,7 +168,7 @@ export async function replayFlow(
             durationMs: Date.now() - t0,
             screenshotKey: key,
             stepResults,
-          }, { buf, judge: opts.judge });
+          }, { judge: opts.judge });
         }
         if (matched === 0) {
           // Drift. Name it, find the nearest survivor, decide.
@@ -185,7 +185,7 @@ export async function replayFlow(
             stepResults.push({ step: i, ok: true, note: `healed ${from} → ${near.value}` });
           } else if (healTarget && near && healCount > 1) {
             const key = await finalShot(env, owner, page, flow.name);
-            return await withTriage(env, {
+            return withTriage({
               flow: flow.name,
               status: "error",
               stepsRun: i,
@@ -195,10 +195,10 @@ export async function replayFlow(
               screenshotKey: key,
               proposals: proposals.length ? proposals : undefined,
               stepResults,
-            }, { buf, judge: opts.judge });
+            }, { judge: opts.judge });
           } else {
             const key = await finalShot(env, owner, page, flow.name);
-            return await withTriage(env, {
+            return withTriage({
               flow: flow.name,
               status: "drift",
               stepsRun: i,
@@ -218,7 +218,7 @@ export async function replayFlow(
               screenshotKey: key,
               proposals: proposals.length ? proposals : undefined,
               stepResults,
-            }, { buf, judge: opts.judge });
+            }, { judge: opts.judge });
           }
         } else {
           locator = found.first();
@@ -266,7 +266,7 @@ export async function replayFlow(
         }
       } catch (err) {
         const key = await finalShot(env, owner, page, flow.name);
-        return await withTriage(env, {
+        return withTriage({
           flow: flow.name,
           status: "error",
           stepsRun: i,
@@ -279,7 +279,7 @@ export async function replayFlow(
           durationMs: Date.now() - t0,
           screenshotKey: key,
           stepResults,
-        }, { buf, judge: opts.judge });
+        }, { judge: opts.judge });
       }
 
       await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
@@ -290,7 +290,7 @@ export async function replayFlow(
         const failed = results.filter((r) => !r.pass);
         if (failed.length > 0) {
           const key = await finalShot(env, owner, page, flow.name);
-          return await withTriage(env, {
+          return withTriage({
             flow: flow.name,
             status: "error",
             stepsRun: i + 1,
@@ -305,7 +305,7 @@ export async function replayFlow(
             durationMs: Date.now() - t0,
             screenshotKey: key,
             stepResults,
-          }, { buf, judge: opts.judge });
+          }, { judge: opts.judge });
         }
       }
     }
@@ -316,7 +316,7 @@ export async function replayFlow(
     const key = await finalShot(env, owner, page, flow.name);
 
     if (failedSuccess.length > 0) {
-      return await withTriage(env, {
+      return withTriage({
         flow: flow.name,
         status: "error",
         stepsRun: flow.steps.length,
@@ -330,7 +330,7 @@ export async function replayFlow(
         durationMs: Date.now() - t0,
         screenshotKey: key,
         stepResults,
-      }, { buf, judge: opts.judge });
+      }, { judge: opts.judge });
     }
 
     // A login flow only mints its auth profile once it actually succeeded —
@@ -371,40 +371,15 @@ function requireLocator(locator: Locator | undefined, step: number): Locator {
 }
 
 /**
- * Attach vision-judge triage to a failed replay. Purely additive: status,
- * verdict and evidence are already final — triage only adds bug class,
- * severity and needs-human. Passes never call this (zero cost on green).
- * The judge can never break a replay: any failure returns the outcome as-is.
+ * Failures used to get vision-judge triage here (bug class, severity,
+ * needs-human) from Workers AI. The judge is removed, so say so on the result
+ * instead of leaving `triage` silently absent. Same gate as before: a failure
+ * with a decision and a screenshot, unless the caller sent `judge: false`.
+ * Status, verdict and evidence are untouched.
  */
-async function withTriage(
-  env: Env,
-  outcome: ReplayOutcome,
-  ctx: { buf: Buffers; judge?: boolean }
-): Promise<ReplayOutcome> {
+export function withTriage(outcome: ReplayOutcome, ctx: { judge?: boolean }): ReplayOutcome {
   if (ctx.judge === false || !outcome.decision || !outcome.screenshotKey) return outcome;
-  try {
-    let png: ArrayBuffer | undefined;
-    try {
-      const obj = await env.ARTIFACTS.get(outcome.screenshotKey);
-      if (obj) png = await obj.arrayBuffer();
-    } catch {
-      // Text-only triage: the trace summary alone is still worth judging.
-    }
-    const triage = await triageFlowFailure(env, {
-      verdict: outcome.decision.verdict,
-      whatChanged: outcome.decision.whatChanged,
-      failedStep: outcome.failedStep,
-      stepsRun: outcome.stepsRun,
-      consoleErrors: ctx.buf.console.filter((c) => c.level === "error").map((c) => c.text),
-      failedRequests: ctx.buf.network
-        .filter((n) => n.failed)
-        .map((n) => `${n.method} ${n.url} → ${n.status ?? "failed"}`),
-      screenshotPng: png,
-    });
-    if (triage) outcome.triage = triage;
-  } catch {
-    // Judge abstained — deterministic outcome stands.
-  }
+  outcome.judge = JUDGE_UNAVAILABLE;
   return outcome;
 }
 
