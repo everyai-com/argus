@@ -24,10 +24,10 @@
   },
   "devDependencies": {
     "@argus/runner": "workspace:*",
-    "@cloudflare/workers-types": "^5.20261004.1",
-    "@types/node": "26.6.4",
+    "@cloudflare/workers-types": "^5.20261216.1",
+    "@types/node": "26.6.12",
     "@types/pixelmatch": "^7.1.0",
     "typescript": "^7.0.2",
-    "wrangler": "^4.147.0"
+    "wrangler": "^4.175.0"
   }
 }
