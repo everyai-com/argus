@@ -7,9 +7,14 @@
  */
 export {
   evalPredicate,
+  judgeRows,
   levenshtein,
   nearestMatch,
   resolveAnchor,
+  rowText,
+  tailUrl,
   weakestTier,
   type EventBuffers,
+  type LostThrough,
+  type Snapshots,
 } from "@argus/core";

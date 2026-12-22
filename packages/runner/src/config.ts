@@ -87,6 +87,13 @@ export function resolveViewport(v: ViewportName | { width: number; height: numbe
 } {
   if (v === undefined) return { ...VIEWPORTS.desktop };
   if (typeof v === "string") {
+    // `phone` is a touch device with a mobile identity (cloud contextOptionsFor);
+    // a bare 375px window here would pass it off as one.
+    if (v === "phone")
+      throw new RunnerError(
+        "bad_config",
+        `viewport "phone" is a touch device, which the local runner doesn't emulate yet — use "mobile" (same size) or run it in the cloud`
+      );
     const named = VIEWPORTS[v];
     if (!named) throw new RunnerError("bad_config", `unknown viewport "${v}" — use mobile, tablet, desktop or { width, height }`);
     return { ...named };

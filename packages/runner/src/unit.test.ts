@@ -47,7 +47,9 @@ group("config", () => {
   it("names viewports from the wire contract", () => {
     expect(resolveViewport("mobile")).toEqual({ width: 375, height: 812 });
     expect(resolveViewport({ width: 900, height: 600 })).toEqual({ width: 900, height: 600 });
-    expect(() => resolveViewport("phone" as never)).toThrow("unknown viewport");
+    expect(() => resolveViewport("watch" as never)).toThrow("unknown viewport");
+    // A real touch device in the cloud; never silently a plain small window here.
+    expect(() => resolveViewport("phone")).toThrow("touch device");
   });
 });
 

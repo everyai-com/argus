@@ -5,8 +5,8 @@
  * ambiguity refusal the cloud's flow replay uses. Nothing here needs a model
  * or an Argus token.
  */
-import type { Locator as PwLocator, Page as PwPage } from "playwright-core";
-import type { Action, Anchor, AnchorResolution, Predicate, PredicateResult } from "@argus/shared";
+import type { CDPSession, Locator as PwLocator, Page as PwPage } from "playwright-core";
+import { NETWORK_PROFILES, VIEWPORTS, type Action, type Anchor, type AnchorResolution, type Predicate, type PredicateResult } from "@argus/shared";
 import {
   ambiguityDecision,
   bindBuffers,
@@ -98,6 +98,8 @@ export class LocalDriver implements Driver {
   private lastActionSeq = 0;
   private inflight = 0;
   private lastNetworkAt = Date.now();
+  /** One CDP session per page for network throttling — a second would carry stale emulation. */
+  private cdp?: CDPSession;
 
   constructor(page: PwPage, opts: LocalDriverOptions = {}) {
     this.page = page;
@@ -192,6 +194,36 @@ export class LocalDriver implements Driver {
       case "scroll":
         await page.mouse.wheel(0, action.direction === "down" ? action.amount : -action.amount);
         return {};
+      case "viewport": {
+        // Same semantics as the cloud's applyViewport: an exact size overrides the preset's dimension.
+        const preset = action.viewport ? VIEWPORTS[action.viewport] : undefined;
+        const current = page.viewportSize() ?? VIEWPORTS.desktop;
+        const width = action.width ?? preset?.width;
+        const height = action.height ?? preset?.height;
+        if (width === undefined && height === undefined && !action.colorScheme)
+          throw new Error("viewport action needs a viewport preset, a width/height, or a colorScheme");
+        if (width !== undefined || height !== undefined)
+          await page.setViewportSize({ width: width ?? current.width, height: height ?? current.height });
+        if (action.colorScheme) await page.emulateMedia({ colorScheme: action.colorScheme });
+        return {};
+      }
+      case "network": {
+        // Same semantics as the cloud's applyNetwork: offline via the context, throttling via CDP.
+        await page.context().setOffline(action.profile === "offline");
+        const p = action.profile === "none" || action.profile === "offline" ? undefined : NETWORK_PROFILES[action.profile];
+        if (!this.cdp && !p) return {}; // never throttled: nothing to lift
+        if (!this.cdp) {
+          this.cdp = await page.context().newCDPSession(page);
+          await this.cdp.send("Network.enable");
+        }
+        await this.cdp.send("Network.emulateNetworkConditions", {
+          offline: false,
+          latency: p?.latency ?? 0,
+          downloadThroughput: p?.downloadThroughput ?? -1,
+          uploadThroughput: p?.uploadThroughput ?? -1,
+        });
+        return {};
+      }
       case "press":
         if (!action.anchor) {
           await page.keyboard.press(action.key);
@@ -212,7 +244,7 @@ export class LocalDriver implements Driver {
     try {
       switch (action.action) {
         case "click":
-          await locator.click({ timeout });
+          await locator.click({ timeout, clickCount: action.clickCount });
           break;
         case "fill":
           await locator.fill(action.value, { timeout });

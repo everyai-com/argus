@@ -16,6 +16,7 @@ export interface LocatorLike {
   nth(index: number): LocatorLike;
   isVisible(): Promise<boolean>;
   innerText(options?: { timeout?: number }): Promise<string>;
+  allInnerTexts(): Promise<string[]>;
   evaluateAll(fn: any, arg?: any): Promise<any>;
 }
 

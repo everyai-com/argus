@@ -13,15 +13,15 @@ describe("task board", () => {
     await page.goto(home);
 
     await expect(page.getByRole("heading", "Task Board")).toBeVisible();
-    await expect(page.getByTestId("task-count")).toHaveText("2 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("2 tasks");
     await expect(page.getByRole("listitem")).toHaveText(["Ship Argus", "Test everything"]);
   });
 
   test("Add posts the task and lists it", async ({ page, network }) => {
     await page.goto(home);
-    await expect(page.getByTestId("task-count")).toHaveText("2 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("2 tasks");
 
-    await page.getByPlaceholder("New task title").fill("Write the local runner");
+    await page.getByLabel("Task title").fill("Write the local runner");
     await page.getByRole("button", "Add").click();
 
     // Consequence first (the POST really succeeded, exactly once), then what the user sees.
@@ -31,32 +31,32 @@ describe("task board", () => {
       "Test everything",
       "Write the local runner",
     ]);
-    await expect(page.getByTestId("task-count")).toHaveText("3 task(s)");
-    await expect(page.getByPlaceholder("New task title")).toHaveValue("");
+    await expect(page.getByTestId("task-count")).toHaveText("3 tasks");
+    await expect(page.getByLabel("Task title")).toHaveValue("");
   });
 
   test("Enter in the title field adds the task", async ({ page, network }) => {
     await page.goto(home);
-    await expect(page.getByTestId("task-count")).toHaveText("2 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("2 tasks");
 
-    const title = page.getByPlaceholder("New task title");
+    const title = page.getByLabel("Task title");
     await title.fill("Added with Enter");
     await title.press("Enter");
 
     await expect(network).toHaveRequest({ method: "POST", url: "/api/tasks", status: 201, times: 1 });
     await expect(page.getByText("Added with Enter")).toBeVisible();
-    await expect(page.getByTestId("task-count")).toHaveText("3 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("3 tasks");
   });
 
   test("a blank title adds nothing and sends no request", async ({ page, network }) => {
     await page.goto(home);
-    await expect(page.getByTestId("task-count")).toHaveText("2 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("2 tasks");
 
-    await page.getByPlaceholder("New task title").fill("   ");
+    await page.getByLabel("Task title").fill("   ");
     await page.getByRole("button", "Add").click();
 
     await expect(network).not.toHaveRequest({ method: "POST", url: "/api/tasks" });
     await expect(page.getByRole("listitem")).toHaveCount(2);
-    await expect(page.getByTestId("task-count")).toHaveText("2 task(s)");
+    await expect(page.getByTestId("task-count")).toHaveText("2 tasks");
   });
 });

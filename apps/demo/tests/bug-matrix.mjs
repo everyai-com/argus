@@ -16,7 +16,7 @@ const cli = join(demo, "..", "..", "packages", "cli", "dist", "index.js");
 const variants = [
   { bug: "silent500", verdict: "expectation_failed", evidence: /→ 500/, want: "the POST-201 expectation sees the 500 behind an optimistic render" },
   { bug: "deadbutton", verdict: "expectation_failed", evidence: /no request to "\/api\/tasks" was made at all/, want: "the dead button makes no POST at all" },
-  { bug: "wrongstate", verdict: "expectation_failed", evidence: /text is "42 task\(s\)"/, want: "the counter shows the hardcoded 42" },
+  { bug: "wrongstate", verdict: "expectation_failed", evidence: /text is "42 tasks"/, want: "the counter shows the hardcoded 42" },
   { bug: "slowreq", verdict: "expectation_failed", evidence: /text is "Loading…"/, want: "the list is still loading when the budget runs out" },
   // The two a locator-only suite passes straight over — caught by the audit gates.
   { bug: "overflow", verdict: "horizontal_overflow", evidence: /banner/, want: "the audit gate names the 1600px banner" },

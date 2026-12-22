@@ -14,7 +14,7 @@ import type { Action, Anchor, FlowDraft, FlowStep, NetworkEvent, Predicate, View
 export interface TargetInfo {
   /** Anchors that may identify the element, best first (testid → role+name → text → css). */
   candidates: Anchor[];
-  /** A password field: its value must never be returned. */
+  /** A secret field (password, OTP, card, token): its value must never be returned. */
   secure: boolean;
   /** The field's own name (testid, name attribute or id) — names its placeholder. */
   hint: string;
@@ -39,9 +39,15 @@ export function describeTarget(target: any): TargetInfo | undefined {
   const clean = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim();
   const tag = String(el.tagName).toLowerCase();
   const type = tag === "input" ? String(el.getAttribute("type") || "text").toLowerCase() : "";
+  // Secret fields — password, one-time code, card number/CVC, API token — are
+  // never recorded or returned (AGENTS.md: the recorder writes them as ${VAR}).
+  const attr = (n: string) => String(el.getAttribute(n) || "").toLowerCase();
+  const fieldHint = [attr("name"), attr("id"), attr("aria-label"), attr("placeholder")].join(" ");
   if (
     tag === "input" &&
-    (type === "password" || String(el.getAttribute("autocomplete") || "").toLowerCase().includes("password"))
+    (type === "password" ||
+      /password|one-time-code|cc-number|cc-csc/.test(attr("autocomplete")) ||
+      /pass(word|code)?\b|secret|token|\botp\b|\bpin\b|cvv|cvc|api[-_ ]?key/.test(fieldHint))
   ) {
     el.__argusSecure = true; // sticky: survives a "show password" toggle
   }
