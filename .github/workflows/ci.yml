@@ -37,4 +37,14 @@ jobs:
           fi
           pnpm --version
       - run: pnpm install --frozen-lockfile
+      # `pnpm check` runs the local-runner suites, which launch a real Chromium.
+      # --install-browser fetches the browser, not its OS libraries: GitHub's image
+      # ships them, a bare root container (Flare) doesn't. Runs only there.
+      - name: Ensure Chromium system libraries
+        run: |
+          if [ "$(id -u)" = "0" ] && command -v apt-get >/dev/null 2>&1; then
+            pnpm --filter @argus/runner exec playwright-core install-deps chromium
+          else
+            echo "not a root apt container — system libraries are the image's job; skipping"
+          fi
       - run: pnpm check
