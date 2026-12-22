@@ -97,6 +97,17 @@ interface StepTarget {
  */
 const SEQ_BLOCK = 1_000_000_000;
 
+/**
+ * A fresh step log. A throttled session starts with its throttle as step 0 —
+ * the same rule recordings follow — so a draft replays on the network the
+ * journey was driven on.
+ */
+export function freshStepLog(startUrl: string, network: string | undefined, sinceSeq: number): StepLog {
+  const steps: FlowStep[] =
+    network && network !== "none" ? [{ action: { action: "network", profile: network } as Action, expect: [] }] : [];
+  return { startUrl, steps, blockers: [], dropped: 0, sinceSeq };
+}
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
@@ -225,13 +236,7 @@ export class BrowserSession extends DurableObject<Env> {
     this.meta = meta;
     await this.ctx.storage.put("meta", meta);
     await this.ctx.storage.setAlarm(now + body.ttlSeconds * 1000);
-    await this.ctx.storage.put("steps", {
-      startUrl: body.url,
-      steps: [],
-      blockers: [],
-      dropped: 0,
-      sinceSeq: 0,
-    } satisfies StepLog);
+    await this.ctx.storage.put("steps", freshStepLog(body.url, body.network, 0));
 
     let page: Page;
     const t = { start: Date.now(), page: 0, goto: 0, settle: 0 };
@@ -716,10 +721,15 @@ export class BrowserSession extends DurableObject<Env> {
           ref = "e" + ++counter;
           el.setAttribute("data-argus-ref", ref);
         }
+        // Same secret rule as describeTarget / collectSnapshot.
+        const attr = (n: string) => String(el.getAttribute(n) || "").toLowerCase();
         if (
           el.tagName === "INPUT" &&
-          (String(el.getAttribute("type")).toLowerCase() === "password" ||
-            /password|one-time-code|cc-number|cc-csc/.test(String(el.getAttribute("autocomplete") || "").toLowerCase()))
+          (attr("type") === "password" ||
+            /password|one-time-code|cc-number|cc-csc/.test(attr("autocomplete")) ||
+            /pass(word|code)?\b|secret|token|\botp\b|\bpin\b|cvv|cvc|api[-_ ]?key/.test(
+              [attr("name"), attr("id"), attr("aria-label"), attr("placeholder")].join(" ")
+            ))
         ) {
           el.__argusSecure = true; // sticky: survives a "show password" toggle
         }
@@ -1093,15 +1103,10 @@ export class BrowserSession extends DurableObject<Env> {
   // -------------------------------------------------------------------------
 
   private async loadStepLog(): Promise<StepLog> {
-    return (
-      (await this.ctx.storage.get<StepLog>("steps")) ?? {
-        startUrl: (await this.loadMeta())?.url ?? "",
-        steps: [],
-        blockers: [],
-        dropped: 0,
-        sinceSeq: 0,
-      }
-    );
+    const log = await this.ctx.storage.get<StepLog>("steps");
+    if (log) return log;
+    const meta = await this.loadMeta();
+    return freshStepLog(meta?.url ?? "", meta?.network, 0);
   }
 
   /** Bookkeeping only: a storage hiccup here must never fail the action it follows. */
@@ -1144,13 +1149,7 @@ export class BrowserSession extends DurableObject<Env> {
     });
 
     if (req.reset) {
-      await this.ctx.storage.put("steps", {
-        startUrl: page.url(),
-        steps: [],
-        blockers: [],
-        dropped: 0,
-        sinceSeq: this.seq,
-      } satisfies StepLog);
+      await this.ctx.storage.put("steps", freshStepLog(page.url(), meta?.network, this.seq));
     }
     return json(draft);
   }

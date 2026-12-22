@@ -88,11 +88,17 @@ export function collectSnapshot(opts: { maxEls: number; maxText: number }): Snap
       break;
     }
 
-    // A password field stays secure for the life of the node, even after a
-    // "show password" toggle flips its type to text.
+    // A secret field — password, one-time code, card number/CVC, API token —
+    // stays secure for the life of the node, even after a "show password"
+    // toggle flips its type to text. Same rule as describeTarget (session-steps).
+    const attr = (n: string) => String(el.getAttribute(n) || "").toLowerCase();
     if (
       tag === "input" &&
-      (type === "password" || String(el.getAttribute("autocomplete") || "").toLowerCase().includes("password"))
+      (type === "password" ||
+        /password|one-time-code|cc-number|cc-csc/.test(attr("autocomplete")) ||
+        /pass(word|code)?\b|secret|token|\botp\b|\bpin\b|cvv|cvc|api[-_ ]?key/.test(
+          [attr("name"), attr("id"), attr("aria-label"), attr("placeholder")].join(" ")
+        ))
     ) {
       el.__argusSecure = true;
     }

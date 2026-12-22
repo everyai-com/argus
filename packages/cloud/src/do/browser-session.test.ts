@@ -8,7 +8,7 @@
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { ActBatchResultSchema, ActResultSchema, FlowDraftSchema, FlowSchema, type ActResult, type FlowDraft } from "@argus/shared";
-import { BrowserSession } from "./browser-session";
+import { BrowserSession, freshStepLog } from "./browser-session";
 
 const SECRET = "hunter2-secret";
 
@@ -241,6 +241,33 @@ describe("session actions answer with the step and the screen diff", () => {
       })
     );
     expect(JSON.stringify(seen)).not.toContain(SECRET);
+  });
+
+  it("treats one-time codes and API tokens as secrets too, not only passwords", async () => {
+    const { call } = await leased();
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<input autocomplete="one-time-code" name="code" data-testid="otp" /><input name="api_token" data-testid="api-token" />`
+    );
+    const seen: unknown[] = [];
+    for (const testid of ["otp", "api-token"]) {
+      const fill = await call<ActResult>("act", { action: "fill", anchor: { testid }, value: SECRET });
+      seen.push(fill);
+      expect((fill.step!.action as { value: string }).value).toMatch(/^\$\{[A-Z_]+\}$/);
+      // The first fill reports its (newly inserted) field under `added`, the second under `changed`.
+      expect(JSON.stringify(fill.diff)).toContain("[redacted]");
+    }
+    seen.push(await call("query", { interactive: true }));
+    seen.push(await call("flow-draft"));
+    expect(JSON.stringify(seen)).not.toContain(SECRET);
+  });
+
+  it("starts a throttled session's draft on its throttle, like a recording", () => {
+    expect(freshStepLog("http://app.test/", "slow3g", 0).steps).toEqual([
+      { action: { action: "network", profile: "slow3g" }, expect: [] },
+    ]);
+    expect(freshStepLog("http://app.test/", "none", 0).steps).toEqual([]);
+    expect(freshStepLog("http://app.test/", undefined, 7)).toMatchObject({ steps: [], sinceSeq: 7 });
   });
 
   it("returns the accumulated steps as a flow that saves as it stands", async () => {
