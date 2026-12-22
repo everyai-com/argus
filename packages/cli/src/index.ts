@@ -1,6 +1,7 @@
 /**
  * argus CLI — "just apply it" from any project.
  *
+ *   argus run [files]         run code-first tests on a local Chromium
  *   argus test <url>          run the cloud smoke suite against a URL
  *   argus sessions            list active cloud browser sessions
  *   argus config              show resolved config
@@ -35,7 +36,9 @@ import { runFixLoop, type FixDeps, type FixOutcome, type Suite } from "./fix";
 import { patrolTick, type PatrolState } from "./patrol";
 import { runUntangle, type UntangleOutcome } from "./untangle";
 import { PERSONAS, extractReport, mergeReports, personaPrompt, renderReport } from "./personas";
+import { runLocal } from "./run-local";
 import { compareVersions, npmLatest, validateFlowFile } from "./doctor";
+import { formatFlowFailures } from "./flow-report";
 
 // --- tiny ANSI helpers (no deps) -------------------------------------------
 const isTTY = process.stdout.isTTY;
@@ -452,6 +455,13 @@ async function generatePresetSuite(
   return { flows, skipped, probe };
 }
 
+/** Print every non-passing flow: name, failing step, expected vs actual, evidence. */
+function printFlowFailures(cfg: Config, results: unknown, flows: unknown[], runId?: string): void {
+  for (const line of formatFlowFailures(results, flows, { api: cfg.api, runId })) {
+    console.log(`  ${line.startsWith("✘") ? red(line) : dim(line)}`);
+  }
+}
+
 interface LiveCheck {
   name: string;
   status: string;
@@ -781,6 +791,12 @@ async function runVerifyCommand(
             : red("✘");
     console.log(`  ${mark} ${check.name}: ${check.status} ${dim(`(${check.detail})`)}`);
   }
+  // The gate's feedback: without this a red run names no flow and no cause.
+  const flowCheck = checks.find((c) => c.name === "flows");
+  if (flowCheck && flowCheck.status !== "pass" && flowCheck.status !== "skipped") {
+    console.log(bold("\n  Failed flows:"));
+    printFlowFailures(cfg, (flowCheck.report as { results?: unknown } | undefined)?.results, flows, flowCheck.runId);
+  }
   if (overall === "flaky") {
     console.log(
       yellow(
@@ -818,6 +834,11 @@ async function quickstart(startCfg: Config): Promise<void> {
 
 async function main(): Promise<void> {
   const [, , command, ...args] = process.argv;
+
+  // argus run [files] — code-first tests on a local Chromium. Before config
+  // resolution on purpose: a local run needs no API URL and no token.
+  if (command === "run") process.exit(await runLocal(args, process.cwd()));
+
   const cfg = loadConfig();
 
   // Bare `argus` on a TTY is the guided quickstart. Piped/non-TTY keeps
@@ -1392,11 +1413,8 @@ async function main(): Promise<void> {
             status: string;
             passed: number;
             failed: number;
-            results: Array<{
-              flow: string;
-              status: string;
-              decision?: { whatChanged: string; nextAction: string };
-            }>;
+            runId?: string;
+            results: unknown;
           }>(oc, "POST", "/v1/flows/verify", {
             flows,
             baseUrl: target,
@@ -1408,11 +1426,7 @@ async function main(): Promise<void> {
           console.log(
             `\n${flowsOk ? green(bold(" FLOWS PASS ")) : red(bold(" FLOWS FAIL "))} ${verdict.passed}/${flows.length}`
           );
-          for (const r of verdict.results) {
-            if (r.status === "ok") continue;
-            console.log(`  ${red("✘")} ${r.flow}`);
-            if (r.decision) console.log(`      ${dim("→ " + r.decision.nextAction)}`);
-          }
+          printFlowFailures(oc, verdict.results, flows, verdict.runId);
         }
 
         const ok = report.status === "pass" && flowsOk;
@@ -1482,6 +1496,7 @@ async function main(): Promise<void> {
       const verdict = await api<{
         status: string;
         summary: string;
+        runId?: string;
         results: Array<{ flow: string; status: string; durationMs: number; decision?: { whatChanged: string; nextAction: string } }>;
       }>(live, "POST", "/v1/flows/verify", {
         flows,
@@ -1495,7 +1510,10 @@ async function main(): Promise<void> {
       console.log(`\n${ok ? green(bold(" GATE PASS ")) : red(bold(" GATE FAIL "))} ${verdict.summary}\n`);
       for (const r of verdict.results) {
         console.log(`  ${r.status === "ok" ? green("✔") : red("✘")} ${r.flow} ${dim(`${(r.durationMs / 1000).toFixed(1)}s`)}`);
-        if (r.decision) console.log(`      ${dim(r.decision.whatChanged.slice(0, 120))}`);
+      }
+      if (!ok) {
+        console.log();
+        printFlowFailures(cfg, verdict.results, flows, verdict.runId);
       }
       if (ok && versionId) {
         console.log(`\n${dim("promote with:")} ${bold(`npx wrangler versions deploy ${versionId} -y`)}`);
@@ -1901,6 +1919,8 @@ usage:
   argus patrol <url>           re-verify <url> whenever origin/main gets a new commit
                                (--every 30 min, --branch main, --once; --fix runs
                                argus fix on confirmed failures; state in .argus/patrol.json)
+  argus run [files]            run *.argus.ts tests on a local Chromium — starts and stops
+                               your app itself; no cloud, no tunnel, no token
   argus test [url|port]        smoke suite (bare port tunnels, blank detects)
   argus test --local <port>    tunnel a local app to the cloud and test it
   argus audit [url|port]       a11y, perf, links, visual regression (port/detect as above)

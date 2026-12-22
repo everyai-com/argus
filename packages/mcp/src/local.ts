@@ -102,7 +102,7 @@ async function target(page: AnyPage, ref?: string, anchor?: Anchor) {
     return { locator, resolution: undefined };
   }
   if (!anchor) throw new Error("this action needs a ref or an anchor");
-  const { locator, via } = resolveAnchor(page, anchor);
+  const { locator, via } = resolveAnchor<AnyPage>(page, anchor);
   const matched = await locator.count();
   // Verify-or-refuse: an anchor that is missing or ambiguous is an error, never a guess.
   if (matched !== 1) throw new Error(`anchor via ${via} matched ${matched} elements — make it unique`);
@@ -195,7 +195,7 @@ async function query(s: LocalSession, body: { anchor?: Anchor; interactive?: boo
   const page = s.page;
   const limit = body.limit ?? 50;
   if (body.anchor) {
-    const { locator, via } = resolveAnchor(page, body.anchor);
+    const { locator, via } = resolveAnchor<AnyPage>(page, body.anchor);
     const n = await locator.count();
     const elements = [];
     for (let i = 0; i < Math.min(n, limit); i++) {

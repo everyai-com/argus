@@ -21,12 +21,16 @@ import {
   type AnchorResolution,
   type ConsoleEvent,
   type FlowStep,
+  type ScreenDiff,
   type NetworkEvent,
   type PredicateResult,
   type StreamEvent,
   ActBatchRequestSchema,
   AssertRequestSchema,
   ActionSchema,
+  FlowDraftRequestSchema,
+  FLOW_DRAFT_MAX_STEPS,
+  SCREEN_DIFF_LIMITS,
   ObserveRequestSchema,
   QueryRequestSchema,
   ScreenshotRequestSchema,
@@ -40,6 +44,8 @@ import {
   type NetworkProfile,
 } from "@argus/shared";
 import { evalPredicate, resolveAnchor, weakestTier, type LostThrough } from "../verify";
+import { collectSnapshot, diffSnapshots, type Snapshot } from "../screen-diff";
+import { buildFlowDraft, buildStep, describeTarget, scrub, type BuiltStep } from "../session-steps";
 import { actEffects, isInteraction, pageState, pendingFeedback } from "../detectors";
 import { applyNetwork, applyViewport, contextOptionsFor, settleBudget, slowRequest, trackInflight, waitForQuiet } from "../flow-utils";
 import { hostOf, loadAuthProfile, saveAuthProfile } from "../auth-store";
@@ -59,6 +65,29 @@ interface SessionMeta {
   createdAt: string;
   expiresAt: string;
   released: boolean;
+}
+
+/**
+ * Every successful action since the lease (or the last reset), in saved-flow
+ * form — what `/flow-draft` answers. One storage key per session DO.
+ */
+interface StepLog {
+  startUrl: string;
+  steps: FlowStep[];
+  /** Reasons a step cannot be saved as it is, each naming its step. */
+  blockers: string[];
+  /** Steps past FLOW_DRAFT_MAX_STEPS: counted, not kept. */
+  dropped: number;
+  /** Ring-buffer cursor when the log began, so a draft reads only its own events. */
+  sinceSeq: number;
+}
+
+/** What a resolved target contributes to its step. */
+interface StepTarget {
+  anchor?: Anchor;
+  matched?: number;
+  secure?: boolean;
+  hint?: string;
 }
 
 /**
@@ -98,6 +127,10 @@ export class BrowserSession extends DurableObject<Env> {
   private recovered?: Recovered;
   /** Main-frame navigations — `navigated` must catch reloads and same-URL posts. */
   private navCount = 0;
+
+  // The previous observation of the page — what the next action's diff is
+  // measured against. In-memory: after an eviction the next action re-baselines.
+  private lastSnap?: Snapshot;
   /** Monotonic across documents so a stale ref can't hit an element on a new page. */
   private refCounter = 0;
   private pageInFlight?: Promise<Page>;
@@ -129,6 +162,8 @@ export class BrowserSession extends DurableObject<Env> {
           return await this.handleRecordStart(request);
         case "/record-stop":
           return await this.handleRecordStop();
+        case "/flow-draft":
+          return await this.handleFlowDraft(request);
         case "/release":
           return await this.handleRelease();
         case "/info":
@@ -190,6 +225,13 @@ export class BrowserSession extends DurableObject<Env> {
     this.meta = meta;
     await this.ctx.storage.put("meta", meta);
     await this.ctx.storage.setAlarm(now + body.ttlSeconds * 1000);
+    await this.ctx.storage.put("steps", {
+      startUrl: body.url,
+      steps: [],
+      blockers: [],
+      dropped: 0,
+      sinceSeq: 0,
+    } satisfies StepLog);
 
     let page: Page;
     const t = { start: Date.now(), page: 0, goto: 0, settle: 0 };
@@ -200,6 +242,8 @@ export class BrowserSession extends DurableObject<Env> {
       t.goto = Date.now();
       await this.settle(page, 3_000);
       t.settle = Date.now();
+      // The first observation: the first action's diff is measured against it.
+      this.lastSnap = await this.snapshot(page);
     } catch (err) {
       // The Worker frees the Coordinator slot on a failed init; without this the
       // browser stayed connected (and uncounted) until the TTL alarm — a client
@@ -316,6 +360,7 @@ export class BrowserSession extends DurableObject<Env> {
   }
 
   private async openPage(): Promise<Page> {
+    this.lastSnap = undefined; // a new or reattached page re-baselines its screen diff
     const meta = await this.loadMeta();
     // A DO that was never /init-ed is not a lease — launching here would start a
     // browser no Coordinator slot accounts for.
@@ -541,44 +586,89 @@ export class BrowserSession extends DurableObject<Env> {
 
   private async resolveTarget(
     page: Page,
-    ref?: string,
-    anchor?: Anchor
-  ): Promise<{ locator: Locator; resolution?: AnchorResolution; recAnchor?: Anchor }> {
+    ref: string | undefined,
+    anchor: Anchor | undefined,
+    /** Read the element itself (is it a secret field?) even when an anchor names it. */
+    inspect = false
+  ): Promise<{ locator: Locator; resolution?: AnchorResolution; target: StepTarget }> {
     if (ref) {
       const locator = page.locator(`[data-argus-ref="${ref}"]`).first();
       if ((await locator.count()) === 0)
         throw new Error(
           `ref ${ref} no longer resolves (page changed?) — re-query to get fresh refs`
         );
-      // While recording, derive a durable anchor NOW — after the action the
-      // element (or the whole page) may be gone. No unique anchor = refuse the
-      // action: a recorded step that can't be found again fails every replay.
-      let recAnchor: Anchor | undefined;
-      if (await this.isRecording()) {
-        recAnchor = await this.deriveAnchor(page, locator);
-        if (!recAnchor)
-          throw new Error(
-            `recording: ref ${ref} has no unique semantic anchor (no testid, role+name or unique text) — add a data-testid, or act via an anchor that matches exactly one element`
+      // Derive the durable anchor NOW — after the action the element (or the
+      // whole page) may be gone. A candidate only counts once it resolves, on
+      // the live page, to exactly this element: the step never carries a guess.
+      const info = await page.evaluate(describeTarget, ref).catch(() => undefined);
+      let ambiguous: { anchor: Anchor; matched: number } | undefined;
+      for (const candidate of info?.candidates ?? []) {
+        try {
+          // One call answers both questions: how many match, and is the match this element.
+          const refs = await resolveAnchor(page, candidate).locator.evaluateAll((els) =>
+            (els as unknown as any[]).map((el) => el.getAttribute("data-argus-ref"))
           );
+          const matched = refs.length;
+          if (matched > 1) ambiguous ??= { anchor: candidate, matched };
+          if (matched !== 1 || refs[0] !== ref) continue;
+          return { locator, target: { anchor: candidate, matched, secure: info?.secure, hint: info?.hint } };
+        } catch {
+          /* an anchor the page cannot resolve is not a candidate */
+        }
       }
-      return { locator, recAnchor };
+      // A ref acts on exactly its element, so the action itself is safe; only
+      // its saved step would be a guess. While recording that means refusing —
+      // a recorded step that can't be found again fails every replay.
+      if (await this.isRecording())
+        throw new Error(
+          `recording: ref ${ref} has no unique semantic anchor (no testid, role+name or unique text) — add a data-testid, or act via an anchor that matches exactly one element`
+        );
+      return { locator, target: { ...ambiguous, secure: info?.secure, hint: info?.hint } };
     }
     if (anchor) {
       const { locator, via } = resolveAnchor(page, anchor);
-      const matched = await locator.count();
+      // Inspecting reads the match list once, which also counts it.
+      const info = inspect ? await locator.evaluateAll(describeTarget).catch(() => undefined) : undefined;
+      const matched = info?.matched ?? (await locator.count());
       if (matched === 0) throw new Error(`anchor_not_found via=${via}`);
       // Same rule as flow replay: never act on a guess.
       if (matched > 1)
         throw new Error(
           `ambiguous_anchor via=${via}: ${matched} elements match — narrow it (testid, or role+name) or pass a ref from argus_query`
         );
-      return { locator, resolution: { via, matched }, recAnchor: anchor };
+      return {
+        locator: locator.first(),
+        resolution: { via, matched },
+        target: { anchor, matched, secure: info?.secure, hint: info?.hint },
+      };
     }
     throw new Error("action needs a ref or an anchor");
   }
 
   private async isRecording(): Promise<boolean> {
     return (await this.ctx.storage.get("recording")) !== undefined;
+  }
+
+  /** Observe the page as a snapshot; `undefined` when it cannot be read (mid-navigation). */
+  private async snapshot(page: Page): Promise<Snapshot | undefined> {
+    return await page
+      .evaluate(collectSnapshot, {
+        maxEls: SCREEN_DIFF_LIMITS.snapshotElements,
+        maxText: SCREEN_DIFF_LIMITS.text,
+      })
+      .catch(() => undefined);
+  }
+
+  /** Observe the page and diff it against the previous observation, which it then replaces. */
+  private async observeScreen(
+    page: Page,
+    perList: number
+  ): Promise<{ snap?: Snapshot; diff?: ScreenDiff }> {
+    const snap = await this.snapshot(page);
+    if (!snap) return {};
+    const diff = this.lastSnap ? diffSnapshots(this.lastSnap, snap, perList) : undefined;
+    this.lastSnap = snap;
+    return { snap, diff };
   }
 
   // -------------------------------------------------------------------------
@@ -626,6 +716,14 @@ export class BrowserSession extends DurableObject<Env> {
           ref = "e" + ++counter;
           el.setAttribute("data-argus-ref", ref);
         }
+        if (
+          el.tagName === "INPUT" &&
+          (String(el.getAttribute("type")).toLowerCase() === "password" ||
+            /password|one-time-code|cc-number|cc-csc/.test(String(el.getAttribute("autocomplete") || "").toLowerCase()))
+        ) {
+          el.__argusSecure = true; // sticky: survives a "show password" toggle
+        }
+        const secure = el.__argusSecure === true;
         out.push({
           ref,
           tag: el.tagName.toLowerCase(),
@@ -635,7 +733,8 @@ export class BrowserSession extends DurableObject<Env> {
             (el as HTMLInputElement).placeholder ??
             undefined,
           testid: el.getAttribute("data-testid") ?? undefined,
-          text: (el.innerText || (el as HTMLInputElement).value || "")
+          // What a secret field holds is never returned, in any observation.
+          text: (el.innerText || (secure ? "" : (el as HTMLInputElement).value) || "")
             .trim()
             .slice(0, 80) || undefined,
           visible: true,
@@ -710,7 +809,8 @@ export class BrowserSession extends DurableObject<Env> {
     for (const step of req.steps) {
       // A step that throws (e.g. the lease expired mid-batch) must not discard
       // the results of steps whose side effects already happened.
-      const result = await this.performAction(step).catch(
+      // Up to 50 diffs ride one response, so each is held to the tighter limit.
+      const result = await this.performAction(step, SCREEN_DIFF_LIMITS.perListBatch).catch(
         (err): ActResult => ({ ok: false, error: String(err).slice(0, 400) })
       );
       results.push(result);
@@ -720,10 +820,16 @@ export class BrowserSession extends DurableObject<Env> {
     return json({ results, completed });
   }
 
-  private async performAction(action: Action): Promise<ActResult> {
+  private async performAction(
+    action: Action,
+    diffLimit: number = SCREEN_DIFF_LIMITS.perList
+  ): Promise<ActResult> {
     const recoveredBefore = this.recovered?.at;
     const page = await this.ensurePage();
     const recovered = this.recovered && this.recovered.at !== recoveredBefore ? { recovered: this.recovered } : {};
+    // The screen diff is measured against the previous observation; only a
+    // session without one (a fresh DO instance, a reopened page) baselines here.
+    if (!this.lastSnap) this.lastSnap = await this.snapshot(page);
 
     // Snapshot "before" so effects are observed, not assumed.
     const urlBefore = page.url();
@@ -738,8 +844,13 @@ export class BrowserSession extends DurableObject<Env> {
     const tAction = Date.now();
 
     let resolution: AnchorResolution | undefined;
-    let recAnchor: Anchor | undefined; // derived pre-action while recording
-    let secretVar: string | undefined; // set when a recorded fill is a secret
+    let target: StepTarget = {}; // resolved pre-action: anchor, and whether it is a secret field
+    const aim = async (ref?: string, anchor?: Anchor, inspect = false) => {
+      const t = await this.resolveTarget(page, ref, anchor, inspect);
+      resolution = t.resolution;
+      target = t.target;
+      return t.locator;
+    };
     try {
       switch (action.action) {
         case "goto":
@@ -767,54 +878,39 @@ export class BrowserSession extends DurableObject<Env> {
         case "scroll":
           await page.mouse.wheel(0, action.direction === "down" ? action.amount : -action.amount);
           break;
-        case "click": {
-          const t = await this.resolveTarget(page, action.ref, action.anchor);
-          resolution = t.resolution;
-          recAnchor = t.recAnchor;
-          await t.locator.click({ timeout: 5_000, clickCount: action.clickCount });
+        case "click":
+          await (await aim(action.ref, action.anchor)).click({ timeout: 5_000, clickCount: action.clickCount });
           break;
-        }
-        case "fill": {
-          const t = await this.resolveTarget(page, action.ref, action.anchor);
-          resolution = t.resolution;
-          recAnchor = t.recAnchor;
-          // A secret typed while recording must never land in a saved flow.
-          if (recAnchor) secretVar = await this.secretPlaceholder(t.locator);
-          await t.locator.fill(action.value, { timeout: 5_000 });
+        case "fill":
+          // inspect: a fill must know whether its field holds a secret.
+          await (await aim(action.ref, action.anchor, true)).fill(action.value, { timeout: 5_000 });
           break;
-        }
-        case "select": {
-          const t = await this.resolveTarget(page, action.ref, action.anchor);
-          resolution = t.resolution;
-          recAnchor = t.recAnchor;
-          await t.locator.selectOption(action.value, { timeout: 5_000 });
+        case "select":
+          await (await aim(action.ref, action.anchor)).selectOption(action.value, { timeout: 5_000 });
           break;
-        }
-        case "press": {
+        case "press":
           if (action.ref || action.anchor) {
-            const t = await this.resolveTarget(page, action.ref, action.anchor);
-            resolution = t.resolution;
-            recAnchor = t.recAnchor;
-              await t.locator.press(action.key, { timeout: 5_000 });
+            await (await aim(action.ref, action.anchor)).press(action.key, { timeout: 5_000 });
           } else {
             await page.keyboard.press(action.key);
           }
           break;
-        }
-        case "hover": {
-          const t = await this.resolveTarget(page, action.ref, action.anchor);
-          resolution = t.resolution;
-          recAnchor = t.recAnchor;
-          await t.locator.hover({ timeout: 5_000 });
+        case "hover":
+          await (await aim(action.ref, action.anchor)).hover({ timeout: 5_000 });
           break;
-        }
       }
     } catch (err) {
-      return { ok: false, resolution, error: String(err).slice(0, 400), ...recovered };
+      let error = String(err).slice(0, 400);
+      // Playwright's error quotes what it was typing; a secret must not come back that way.
+      if (action.action === "fill" && target.secure) error = scrub(error, action.value);
+      const { diff } = await this.observeScreen(page, diffLimit);
+      return { ok: false, resolution, error, ...recovered, ...(diff ? { diff } : {}) };
     }
 
-    // Recording: persist the step with a durable semantic anchor (never a ref).
-    await this.maybeRecord(action, recAnchor, secretVar);
+    // The step that repeats this action — semantic anchor, never a ref, never a secret.
+    const built = buildStep(action, target);
+    await this.logStep(built);
+    await this.maybeRecord(built.step);
 
     const tSettle = Date.now();
     // While the action's own request is still out: what is the user looking at?
@@ -831,10 +927,14 @@ export class BrowserSession extends DurableObject<Env> {
     const urlAfter = page.url();
     // Same single read also decides focus: landing on the element acted on is not an effect.
     const after = await pageState(page, { detectors: watch, observe: "read" });
+    const { diff } = await this.observeScreen(page, diffLimit);
     return {
       ok: true,
       resolution,
       ...recovered,
+      step: built.step,
+      ...(built.note ? { stepNote: built.note } : {}),
+      ...(diff ? { diff } : {}),
       effects: actEffects({
         action,
         urlBefore,
@@ -850,30 +950,6 @@ export class BrowserSession extends DurableObject<Env> {
         timings: { before: tAction - tStart, action: tSettle - tAction, settle: tAfter - tSettle, after: Date.now() - tAfter },
       }),
     };
-  }
-
-  /**
-   * A field that holds a secret (password, OTP, card, API key) is recorded as
-   * a `${VAR}` placeholder — the flow file never carries the typed value.
-   */
-  private async secretPlaceholder(locator: Locator): Promise<string | undefined> {
-    const info = await locator
-      .evaluate((el: HTMLElement) => {
-        const attr = (n: string) => (el.getAttribute(n) ?? "").toLowerCase();
-        const hint = [attr("name"), attr("id"), attr("aria-label"), attr("placeholder")].join(" ");
-        const auto = attr("autocomplete");
-        const secret =
-          attr("type") === "password" ||
-          /current-password|new-password|one-time-code|cc-number|cc-csc/.test(auto) ||
-          /pass(word|code)?\b|secret|token|\botp\b|\bpin\b|cvv|cvc|api[-_ ]?key/.test(hint);
-        return { secret, auto, hint };
-      })
-      .catch(() => ({ secret: false, auto: "", hint: "" }));
-    if (!info.secret) return undefined;
-    if (/one-time-code|\botp\b/.test(info.auto + " " + info.hint)) return "OTP";
-    if (/cc-|cvv|cvc/.test(info.auto + " " + info.hint)) return "CARD_SECRET";
-    if (/api[-_ ]?key|token/.test(info.hint)) return "API_TOKEN";
-    return "PASSWORD";
   }
 
   // -------------------------------------------------------------------------
@@ -976,104 +1052,109 @@ export class BrowserSession extends DurableObject<Env> {
   }
 
   private async handleRecordStop(): Promise<Response> {
-    const rec = await this.ctx.storage.get<{ name: string; steps: FlowStep[]; placeholders?: string[]; startUrl?: string }>(
-      "recording"
-    );
+    const rec = await this.ctx.storage.get<{ name: string; steps: FlowStep[]; startUrl?: string }>("recording");
     await this.ctx.storage.delete("recording");
     if (!rec) return json({ error: "no active recording" }, 400);
     const meta = await this.loadMeta();
+    // Secret fields were recorded as ${VAR}; replay needs each one set.
+    const placeholders = [
+      ...new Set(
+        rec.steps.flatMap((s) => {
+          const v = (s.action as { value?: unknown }).value;
+          return typeof v === "string" ? [...v.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)].map((m) => m[1]!) : [];
+        })
+      ),
+    ];
     return json({
       name: rec.name,
       steps: rec.steps,
       startUrl: rec.startUrl ?? meta?.url,
       viewport: meta?.viewport ?? "desktop",
       // Secrets typed while recording were saved as ${VAR}; replay needs them set.
-      ...(rec.placeholders?.length
+      ...(placeholders.length
         ? {
-            placeholders: rec.placeholders,
-            note: `secret fields were recorded as placeholders — set ${rec.placeholders.join(", ")} in the environment to replay`,
+            placeholders,
+            note: `secret fields were recorded as placeholders — set ${placeholders.join(", ")} in the environment to replay`,
           }
         : {}),
     });
   }
 
-  /**
-   * Derive a durable semantic anchor from a live element (for recording):
-   * the first rung of the ladder (testid → role+name → text) that resolves to
-   * exactly this one element on the page right now.
-   */
-  private async deriveAnchor(page: Page, locator: Locator): Promise<Anchor | undefined> {
-    let candidates: Anchor[];
-    try {
-      candidates = await locator.evaluate((el: HTMLElement) => {
-        const out: Array<Record<string, string>> = [];
-        const testid = el.getAttribute("data-testid");
-        if (testid) out.push({ testid });
-        const tag = el.tagName.toLowerCase();
-        const type = (el.getAttribute("type") ?? "").toLowerCase();
-        const implicit =
-          tag === "a" && el.hasAttribute("href") ? "link"
-          : tag === "button" || (tag === "input" && ["button", "submit", "reset"].includes(type)) ? "button"
-          : tag === "input" && type === "checkbox" ? "checkbox"
-          : tag === "input" && type === "radio" ? "radio"
-          : tag === "select" ? "combobox"
-          : tag === "textarea" || (tag === "input" && !["hidden", "file", "image", "range", "color"].includes(type)) ? "textbox"
-          : undefined;
-        const role = el.getAttribute("role") ?? implicit;
-        const labelledBy = (el.getAttribute("aria-labelledby") ?? "")
-          .split(/\s+/)
-          .map((id: string) => document.getElementById(id)?.textContent ?? "")
-          .join(" ")
-          .trim();
-        const labelFor = el.id
-          ? (Array.from(document.querySelectorAll("label")) as HTMLElement[]).find((l) => l.getAttribute("for") === el.id)?.textContent
-          : undefined;
-        const wrapping = el.closest("label")?.textContent;
-        const ownText = ["link", "button"].includes(role ?? "") ? el.innerText : undefined;
-        const name = [
-          el.getAttribute("aria-label"),
-          labelledBy,
-          labelFor,
-          wrapping,
-          (el as HTMLInputElement).placeholder,
-          ownText,
-          el.getAttribute("title"),
-        ]
-          .map((v) => (v ?? "").trim().replace(/\s+/g, " "))
-          .find((v) => v.length > 0);
-        if (role && name) out.push({ role, name: name.slice(0, 80) });
-        const text = (el.innerText ?? "").trim().slice(0, 60);
-        if (text) out.push({ text });
-        return out;
-      });
-    } catch {
-      return undefined;
-    }
-    for (const anchor of candidates) {
-      const { locator: found } = resolveAnchor(page, anchor);
-      if ((await found.count().catch(() => 0)) === 1) return anchor;
-    }
-    return undefined;
-  }
-
-  private async maybeRecord(action: Action, anchor: Anchor | undefined, secretVar?: string): Promise<void> {
-    const rec = await this.ctx.storage.get<{ name: string; steps: FlowStep[]; placeholders?: string[] }>("recording");
+  private async maybeRecord(step: FlowStep): Promise<void> {
+    const rec = await this.ctx.storage.get<{ name: string; steps: FlowStep[] }>("recording");
     if (!rec) return;
-    // Strip volatile refs — recorded steps carry semantic anchors only.
-    const cleanAction = { ...action } as Record<string, unknown>;
-    delete cleanAction.ref;
-    delete cleanAction.anchor;
-    if (secretVar && action.action === "fill" && !/^\$\{[A-Z0-9_]+\}$/.test(action.value)) {
-      cleanAction.value = `\${${secretVar}}`;
-      rec.placeholders = [...new Set([...(rec.placeholders ?? []), secretVar])];
-    }
-    rec.steps.push({
-      action: cleanAction as unknown as Action,
-      anchor,
-      expect: [],
-    });
+    rec.steps.push(step);
     await this.ctx.storage.put("recording", rec);
   }
+
+  // -------------------------------------------------------------------------
+  // Flow draft — every successful action accumulates, recording or not, so a
+  // driving session can be turned into a saved flow after the fact.
+  // -------------------------------------------------------------------------
+
+  private async loadStepLog(): Promise<StepLog> {
+    return (
+      (await this.ctx.storage.get<StepLog>("steps")) ?? {
+        startUrl: (await this.loadMeta())?.url ?? "",
+        steps: [],
+        blockers: [],
+        dropped: 0,
+        sinceSeq: 0,
+      }
+    );
+  }
+
+  /** Bookkeeping only: a storage hiccup here must never fail the action it follows. */
+  private async logStep(built: BuiltStep): Promise<void> {
+    try {
+      const log = await this.loadStepLog();
+      if (log.steps.length >= FLOW_DRAFT_MAX_STEPS) {
+        log.dropped++;
+      } else {
+        if (built.blocking && built.note)
+          log.blockers.push(`step ${log.steps.length} (${built.step.action.action}): ${built.note}`);
+        log.steps.push(built.step);
+      }
+      await this.ctx.storage.put("steps", log);
+    } catch {
+      /* the action itself succeeded */
+    }
+  }
+
+  private async handleFlowDraft(request: Request): Promise<Response> {
+    const raw = await request.text();
+    const req = FlowDraftRequestSchema.parse(raw.trim() ? JSON.parse(raw) : {});
+    const page = await this.ensurePage();
+    const meta = await this.loadMeta();
+    const log = await this.loadStepLog();
+
+    // An evicted DO restarts its ring buffers at 0; a cursor ahead of them means "everything".
+    const since = log.sinceSeq > this.seq ? 0 : log.sinceSeq;
+    const label = (meta?.label ?? "").replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^[-_]+|-+$/g, "");
+    const draft = buildFlowDraft({
+      name: req.name ?? (label || "session-flow"),
+      startUrl: log.startUrl,
+      viewport: meta?.viewport ?? "desktop",
+      steps: log.steps,
+      blockers: log.blockers,
+      dropped: log.dropped,
+      finalUrl: page.url(),
+      consoleErrors: this.conBuf.filter((c) => c.level === "error" && c.seq > since).length,
+      network: this.netBuf.filter((n) => n.seq > since),
+    });
+
+    if (req.reset) {
+      await this.ctx.storage.put("steps", {
+        startUrl: page.url(),
+        steps: [],
+        blockers: [],
+        dropped: 0,
+        sinceSeq: this.seq,
+      } satisfies StepLog);
+    }
+    return json(draft);
+  }
+
 
   // -------------------------------------------------------------------------
   // Screenshot

@@ -12,3 +12,4 @@ reticle/
 .argus/worktrees/
 .argus/patrol.json
 .argus/personas/
+**/.argus/runs/
